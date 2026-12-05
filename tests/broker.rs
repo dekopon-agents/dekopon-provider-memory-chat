@@ -1,4 +1,4 @@
-//! Read-only write-denial hosting gap: broker 0.36 enforces read-write JSONL for the
+//! Read-only write-denial hosting gap: the broker enforces read-write JSONL for the
 //! record route and read-only JSONL for recent/search when constructing its routed
 //! constraint catalog (`CapabilityRoute::chat_memory_access`, `ConstraintCatalog::new`).
 //! The real recent/search implementations call only size/read_chunk; no caller input
@@ -11,7 +11,7 @@
 use dekopon_broker::{
     Attestation, AttestorGrant, Broker, BrokerLimits, CapabilityRoute, ChatMemoryConfig,
     ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation, ConversationKind,
-    CredentialStore, IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
+    IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome, Streams, asset::AssetInputs,
@@ -23,7 +23,7 @@ use dekopon_capability::{
     EffectKind, ExecutionConstraints, InvocationOutcome, StorageAccess, StorageConstraints,
     StorageInterface, StorageScope,
 };
-use dekopon_core::{Actor, RiskLevel};
+use dekopon_core::{Actor, AttestedSubject, RiskLevel};
 use dekopon_storage_host::{ContinuityPolicy, StorageHost, StorageLimits};
 use serde_json::{Value, json};
 use std::{
@@ -34,6 +34,7 @@ use std::{
     },
 };
 
+const SLACK_USER: &str = "drn:slack:user:t0123abc:u9xyz";
 const TRACE: &str = "00-0000000000000000000000000000f1c7-00000000000000f1-00";
 
 fn stdout_streams() -> (AssetInputs, std::thread::JoinHandle<Vec<u8>>) {
@@ -65,7 +66,8 @@ fn constraint(
         provider: "memory-chat".parse().unwrap(),
         effect,
         risk,
-        credential: None,
+        default_secret_use: None,
+        egress_profile: None,
         constraints: ExecutionConstraints {
             asset: None,
             timeout_ms: 10_000,
@@ -76,6 +78,7 @@ fn constraint(
                 access,
                 scope: StorageScope::PrivateConversation,
                 retention: Default::default(),
+                namespace: None,
             }),
         },
     }
@@ -146,21 +149,16 @@ async fn broker(root: &Path) -> Broker<InMemoryAuditLog> {
     Broker::new(
         registry,
         "broker".parse().unwrap(),
-        "memory-test".to_owned(),
         policy,
         constraints,
-        CredentialStore::empty(),
-        IdentityDirectory::new([(
-            "slack.t0123abc.u9xyz".parse().unwrap(),
-            "maintainer".parse().unwrap(),
-        )])
-        .unwrap(),
+        IdentityDirectory::new([(SLACK_USER.parse().unwrap(), "maintainer".parse().unwrap())])
+            .unwrap(),
         Arc::new(InMemoryAuditLog::new(64).unwrap()),
         BrokerLimits::default(),
     )
     .unwrap()
     .with_chat_memory(ChatMemoryConfig {
-        continuity_policy: ContinuityPolicy::AuthorityBound,
+        continuity_policy: ContinuityPolicy::Paranoid,
         enabled_agents: vec!["reviewer".parse().unwrap()],
         max_lookback_turns: 200,
         max_recent_turns: 20,
@@ -170,6 +168,7 @@ async fn broker(root: &Path) -> Broker<InMemoryAuditLog> {
         max_turn_bytes: 32768,
         compaction_target_bytes: 8388608,
         compaction_threshold_bytes: 12582912,
+        continuity_migration: None,
     })
     .unwrap()
 }
@@ -185,7 +184,7 @@ fn peer() -> dekopon_broker::AuthenticatedContext {
 fn claim(conversation: &str) -> Attestation {
     let (channel, timestamp) = conversation.split_once(':').unwrap();
     Attestation::for_chat(
-        "slack.t0123abc.u9xyz".parse().unwrap(),
+        AttestedSubject::one(SLACK_USER.parse().unwrap()).unwrap(),
         "reviewer".parse().unwrap(),
         ChatScopeClaim {
             transport: "scientist-slack".parse().unwrap(),
@@ -197,12 +196,15 @@ fn claim(conversation: &str) -> Attestation {
                 thread: Some(timestamp.into()),
             },
             trigger: dekopon_broker::Trigger::Message,
+            delivery: None,
+            participant: None,
+            github: None,
         },
     )
 }
 fn grant() -> AttestorGrant {
     AttestorGrant {
-        namespaces: Some(vec!["slack.t0123abc".into()]),
+        namespaces: Some(vec!["drn:slack:user:t0123abc:*".parse().unwrap()]),
     }
 }
 fn temp_root() -> std::path::PathBuf {
