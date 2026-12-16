@@ -12,9 +12,11 @@ use std::{fmt, io::Write};
 
 const TURNS: &str = "turns.jsonl";
 const CHUNK: u32 = 256 * 1024;
+/// Rewrites tried before forget gives up on a log that keeps growing under it.
+const FORGET_ATTEMPTS: usize = 3;
 
 #[derive(Parser)]
-#[command(name = "memory", about = "Read durable chat memory")]
+#[command(name = "memory", about = "Read and forget durable chat memory")]
 pub struct Args {
     #[command(subcommand)]
     command: Command,
@@ -31,9 +33,18 @@ enum Command {
         #[arg(long)]
         query: String,
     },
+    /// Propose removing the turns with these ids, found about a named topic
+    Forget {
+        /// The topic as the person named it; kept only for the result
+        #[arg(long)]
+        about: String,
+        /// A turn id as `memory search` or `memory recent` returned it
+        #[arg(long = "id", required = true)]
+        ids: Vec<String>,
+    },
 }
 
-/// The broker-only delivered-turn route and two command-proposable reads.
+/// The broker-only delivered-turn route, two command-proposable reads and a forget.
 pub struct MemoryChat;
 /// Hidden delivered-turn recording capability.
 pub struct Record;
@@ -41,6 +52,8 @@ pub struct Record;
 pub struct Recent;
 /// Literal Unicode-lowercase search.
 pub struct Search;
+/// Removal of chosen turns by id.
+pub struct Forget;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +109,16 @@ pub struct SearchInput {
     max_result_bytes: Option<u64>,
 }
 
+/// Caller topic and turn ids, plus the broker-curated operation.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ForgetInput {
+    about: String,
+    ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+}
+
 /// Stable provider failure with a broker-visible code.
 #[derive(Debug)]
 pub struct MemoryError {
@@ -133,7 +156,7 @@ impl Provider for MemoryChat {
     const COMMAND_WORDS: &'static [&'static str] = &["memory"];
     const DESCRIPTION: &'static str = "Durable, on-demand, namespace-isolated chat memory";
     type Args = Args;
-    type Capabilities = (Record, Recent, Search);
+    type Capabilities = (Record, Recent, Search, Forget);
     fn propose(args: Args, _: bool) -> Result<Proposal<Self>, Usage> {
         match args.command {
             Command::Recent { last } if last > 0 => Ok(Proposal::to::<Recent>(RecentInput {
@@ -152,8 +175,15 @@ impl Provider for MemoryChat {
                     max_result_bytes: None,
                 }))
             }
+            Command::Forget { about, ids } if !about.is_empty() && !ids.is_empty() => {
+                Ok(Proposal::to::<Forget>(ForgetInput {
+                    about,
+                    ids,
+                    operation: None,
+                }))
+            }
             _ => Err(Usage::new(
-                "supply a positive --last or nonempty --query TEXT",
+                "supply a positive --last, a nonempty --query TEXT, or a nonempty --about TOPIC with --id ID",
             )),
         }
     }
@@ -219,6 +249,24 @@ impl Capability for Search {
         emit(&bounded_refs(&matched, limit(maximum)?, bytes)?, out)
     }
 }
+impl Capability for Forget {
+    type Provider = MemoryChat;
+    const NAME: &'static str = "forget";
+    const DESCRIPTION: &'static str = "Removes the durable turns with the given ids";
+    const EFFECT: EffectKind = EffectKind::LocalWrite;
+    const RISK: RiskLevel = RiskLevel::High;
+    type Input = ForgetInput;
+    type Needs = Storage<Jsonl>;
+    type Error = MemoryError;
+    fn run(
+        input: ForgetInput,
+        storage: Storage<Jsonl>,
+        out: &mut Stdout,
+    ) -> Result<(), MemoryError> {
+        validate_forget(&input)?;
+        emit(&forget(input, &storage)?, out)
+    }
+}
 fn validate_record(input: &RecordInput) -> Result<(), MemoryError> {
     if input.operation != "record" {
         return Err(invalid());
@@ -252,6 +300,12 @@ fn validate_search(input: &SearchInput) -> Result<(u64, u64, u64), MemoryError> 
         return Err(invalid());
     }
     Ok((lookback, maximum, bytes))
+}
+fn validate_forget(input: &ForgetInput) -> Result<(), MemoryError> {
+    if input.operation.as_deref() != Some("forget") {
+        return Err(invalid());
+    }
+    Ok(())
 }
 fn limit(n: u64) -> Result<usize, MemoryError> {
     usize::try_from(n).map_err(|_| invalid())
@@ -351,6 +405,46 @@ fn compact(turns: &[Turn], lookback: usize, target: u64) -> Result<Vec<u8>, Memo
     }
     selected.reverse();
     Ok(join_lines(&selected))
+}
+/// Rewrites `turns.jsonl` without the given ids. The replace carries the size that was read,
+/// so a turn appended in between makes it fail as `Busy`; then it reads again and retries.
+fn forget(input: ForgetInput, storage_handle: &impl MemoryStore) -> Result<Value, MemoryError> {
+    let mut ids = Vec::new();
+    for id in input.ids {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    for _ in 0..FORGET_ATTEMPTS {
+        let (turns_size, turns_bytes) = read_file(storage_handle, TURNS)?;
+        let turns = parse_lines::<Turn>(&turns_bytes, "dekopon.chat-memory.turn")?;
+        let (removed, not_found): (Vec<&String>, Vec<&String>) = ids
+            .iter()
+            .partition(|id| turns.iter().any(|turn| &turn.id == *id));
+        let kept = turns
+            .iter()
+            .filter(|turn| !ids.contains(&turn.id))
+            .map(|turn| serde_json::to_vec(turn).map_err(|_| corrupt()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = json!({
+            "about": input.about,
+            "removed": removed,
+            "notFound": not_found,
+            "remaining": kept.len(),
+        });
+        if removed.is_empty() {
+            return Ok(result);
+        }
+        match storage_handle.replace(TURNS, turns_size, &join_lines(&kept)) {
+            Ok(()) => return Ok(result),
+            Err(StorageError::Busy) => continue,
+            Err(failure) => return Err(storage(failure)),
+        }
+    }
+    Err(error(
+        "storage-busy",
+        "chat memory changed during every forget attempt; nothing was removed",
+    ))
 }
 fn bounded_result(turns: &[Turn], maximum: usize, max_bytes: u64) -> Result<Value, MemoryError> {
     let refs = turns.iter().collect::<Vec<_>>();
@@ -571,6 +665,8 @@ mod tests {
         data: std::cell::RefCell<Vec<u8>>,
         deny_append: bool,
         deny_replace: bool,
+        /// A line appended once, right after a read reaches the end: a record in between.
+        after_read: std::cell::RefCell<Option<Vec<u8>>>,
     }
     impl MemoryStore for FakeStore {
         fn size(&self, _: &str) -> Result<u64, StorageError> {
@@ -582,14 +678,21 @@ mod tests {
             offset: u64,
             length: u32,
         ) -> Result<dekopon_provider_sdk::provider::jsonl::Chunk, StorageError> {
-            let data = self.data.borrow();
+            let mut data = self.data.borrow_mut();
             let start = offset as usize;
             let end = (start + length as usize).min(data.len());
-            Ok(dekopon_provider_sdk::provider::jsonl::Chunk {
+            let chunk = dekopon_provider_sdk::provider::jsonl::Chunk {
                 bytes: data[start..end].to_vec(),
                 next_offset: end as u64,
                 eof: end == data.len(),
-            })
+            };
+            if chunk.eof
+                && let Some(line) = self.after_read.borrow_mut().take()
+            {
+                data.extend_from_slice(&line);
+                data.push(b'\n');
+            }
+            Ok(chunk)
         }
         fn append(&self, _: &str, expected: u64, bytes: &[u8]) -> Result<u64, StorageError> {
             if self.deny_append {
@@ -597,7 +700,7 @@ mod tests {
             }
             let mut data = self.data.borrow_mut();
             if data.len() as u64 != expected {
-                return Err(StorageError::InvalidArgument);
+                return Err(StorageError::Busy);
             }
             data.extend_from_slice(bytes);
             data.push(b'\n');
@@ -609,7 +712,7 @@ mod tests {
             }
             let mut data = self.data.borrow_mut();
             if data.len() as u64 != expected {
-                return Err(StorageError::InvalidArgument);
+                return Err(StorageError::Busy);
             }
             *data = bytes.to_vec();
             Ok(())
@@ -634,6 +737,7 @@ mod tests {
             data: Default::default(),
             deny_append: false,
             deny_replace: true,
+            after_read: Default::default(),
         };
         assert_eq!(
             record(sample_record("first", 1), &host).unwrap_err().code,
@@ -650,6 +754,7 @@ mod tests {
             data: Default::default(),
             deny_append: true,
             deny_replace: false,
+            after_read: Default::default(),
         };
         assert_eq!(
             record(sample_record("denied", 4096), &readonly)
@@ -658,6 +763,155 @@ mod tests {
             "storage-failed"
         );
         assert!(readonly.data.borrow().is_empty());
+    }
+    fn turn(id: &str, user: &str) -> Turn {
+        Turn {
+            format: "dekopon.chat-memory.turn".into(),
+            version: 1,
+            id: id.into(),
+            commitment: "c".into(),
+            user: user.into(),
+            assistant: "answer".into(),
+        }
+    }
+    fn store_of(turns: &[Turn]) -> FakeStore {
+        let lines = turns
+            .iter()
+            .map(|turn| serde_json::to_vec(turn).unwrap())
+            .collect::<Vec<_>>();
+        FakeStore {
+            data: std::cell::RefCell::new(join_lines(&lines)),
+            deny_append: false,
+            deny_replace: false,
+            after_read: Default::default(),
+        }
+    }
+    fn forget_input(about: &str, ids: &[&str]) -> ForgetInput {
+        ForgetInput {
+            about: about.into(),
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            operation: Some("forget".into()),
+        }
+    }
+    fn stored_ids(store: &FakeStore) -> Vec<String> {
+        parse_lines::<Turn>(&store.data.borrow(), "dekopon.chat-memory.turn")
+            .unwrap()
+            .into_iter()
+            .map(|turn| turn.id)
+            .collect()
+    }
+    fn six_turns() -> FakeStore {
+        store_of(&[
+            turn("a", "lunch plans"),
+            turn("b", "deploy the gateway"),
+            turn("c", "weather"),
+            turn("d", "Deploy failed again"),
+            turn("e", "book club"),
+            turn("f", "after the deploy, a retro"),
+        ])
+    }
+    #[test]
+    fn forget_removes_only_the_chosen_ids() {
+        let store = six_turns();
+        let result = forget(forget_input("deploy", &["b", "d"]), &store).unwrap();
+        assert_eq!(
+            result,
+            json!({"about":"deploy","removed":["b","d"],"notFound":[],"remaining":4})
+        );
+        assert_eq!(stored_ids(&store), ["a", "c", "e", "f"]);
+        let left = read_turns_tail(&store, 10).unwrap();
+        let deploy = left
+            .iter()
+            .filter(|turn| turn.user.to_lowercase().contains("deploy"))
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(deploy, ["f"]);
+    }
+    #[test]
+    fn forget_reports_unknown_ids_and_removes_the_rest() {
+        let store = six_turns();
+        let result = forget(forget_input("deploy", &["missing", "b", "b"]), &store).unwrap();
+        assert_eq!(
+            result,
+            json!({"about":"deploy","removed":["b"],"notFound":["missing"],"remaining":5})
+        );
+        assert_eq!(stored_ids(&store), ["a", "c", "d", "e", "f"]);
+        let before = store.data.borrow().clone();
+        let none = forget(forget_input("deploy", &["missing"]), &store).unwrap();
+        assert_eq!(none["notFound"], json!(["missing"]));
+        assert_eq!(none["remaining"], 5);
+        assert_eq!(*store.data.borrow(), before);
+    }
+    #[test]
+    fn forget_keeps_a_turn_recorded_between_read_and_write() {
+        let store = six_turns();
+        *store.after_read.borrow_mut() =
+            Some(serde_json::to_vec(&turn("g", "deploy late")).unwrap());
+        let result = forget(forget_input("deploy", &["b"]), &store).unwrap();
+        assert_eq!(result["remaining"], 6);
+        assert_eq!(stored_ids(&store), ["a", "c", "d", "e", "f", "g"]);
+    }
+    #[test]
+    fn forget_gives_up_with_a_cause_when_the_log_keeps_changing() {
+        struct Growing(FakeStore);
+        impl MemoryStore for Growing {
+            fn size(&self, name: &str) -> Result<u64, StorageError> {
+                self.0.size(name)
+            }
+            fn read_chunk(
+                &self,
+                name: &str,
+                offset: u64,
+                length: u32,
+            ) -> Result<dekopon_provider_sdk::provider::jsonl::Chunk, StorageError> {
+                let chunk = self.0.read_chunk(name, offset, length)?;
+                if chunk.eof {
+                    let mut data = self.0.data.borrow_mut();
+                    data.extend_from_slice(&serde_json::to_vec(&turn("new", "more")).unwrap());
+                    data.push(b'\n');
+                }
+                Ok(chunk)
+            }
+            fn append(&self, name: &str, expected: u64, bytes: &[u8]) -> Result<u64, StorageError> {
+                self.0.append(name, expected, bytes)
+            }
+            fn replace(&self, name: &str, expected: u64, bytes: &[u8]) -> Result<(), StorageError> {
+                self.0.replace(name, expected, bytes)
+            }
+        }
+        let store = Growing(six_turns());
+        let failure = forget(forget_input("deploy", &["b"]), &store).unwrap_err();
+        assert_eq!(failure.code, "storage-busy");
+        assert!(stored_ids(&store.0).contains(&"b".to_owned()));
+        let refused = FakeStore {
+            deny_replace: true,
+            ..six_turns()
+        };
+        assert_eq!(
+            forget(forget_input("deploy", &["b"]), &refused)
+                .unwrap_err()
+                .code,
+            "storage-failed"
+        );
+    }
+    #[test]
+    fn forget_input_is_operation_bound() {
+        let good = json!({"about":"deploy","ids":["b"],"operation":"forget"});
+        assert!(validate_forget(&serde_json::from_value(good.clone()).unwrap()).is_ok());
+        for bad in [
+            json!({"about":"deploy","ids":["b"]}),
+            json!({"about":"deploy","ids":["b"],"operation":"search"}),
+        ] {
+            assert_eq!(
+                validate_forget(&serde_json::from_value(bad).unwrap())
+                    .unwrap_err()
+                    .code,
+                "invalid-input"
+            );
+        }
+        let mut extra = good;
+        extra["untrusted"] = json!(true);
+        assert!(serde_json::from_value::<ForgetInput>(extra).is_err());
     }
     #[test]
     fn strict_lines_and_bounds() {
