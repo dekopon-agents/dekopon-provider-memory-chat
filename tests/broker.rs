@@ -546,3 +546,55 @@ async fn published_broker_refuses_forget_without_its_grant() {
     drop(host);
     std::fs::remove_dir_all(root).unwrap();
 }
+/// A log just under the compaction threshold: forget must rewrite it within the default
+/// guest memory limit, which a copy per stage (bytes, turns, lines, joined) exceeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn published_broker_forgets_from_a_log_near_the_compaction_threshold() {
+    let root = temp_root();
+    let host = broker(&root.join("storage"), true).await;
+    let conversation = "c0123abc:1712345678.000100";
+    record(&host, conversation, "turn-deploy", "deploy the gateway").await;
+    let log = stored_log(&root);
+    let seeded = std::fs::read(&log).unwrap();
+    let template: Value = serde_json::from_slice(&seeded[..seeded.len() - 1]).unwrap();
+    let mut filler = Vec::new();
+    for index in 0..8_388 {
+        let mut turn = template.clone();
+        turn["id"] = json!(format!("filler-{index}"));
+        turn["user"] = json!("x".repeat(1_060));
+        serde_json::to_writer(&mut filler, &turn).unwrap();
+        filler.push(b'\n');
+    }
+    filler.extend_from_slice(&seeded);
+    assert!(
+        filler.len() > 10_000_000 && filler.len() < 12_582_912,
+        "{}",
+        filler.len()
+    );
+    std::fs::write(&log, &filler).unwrap();
+    let found = ids(&read(
+        &host,
+        conversation,
+        &["search", "--query", "deploy"],
+        "search-large",
+    )
+    .await);
+    assert_eq!(found.len(), 1);
+    let forgotten = read(
+        &host,
+        conversation,
+        &["forget", "--about", "deploy", "--id", &found[0]],
+        "forget-large",
+    )
+    .await;
+    assert_eq!(
+        forgotten,
+        json!({"about":"deploy","removed":[&found[0]],"notFound":[],"remaining":8_388})
+    );
+    assert_eq!(
+        std::fs::read(&log).unwrap(),
+        filler[..filler.len() - seeded.len()]
+    );
+    drop(host);
+    std::fs::remove_dir_all(root).unwrap();
+}

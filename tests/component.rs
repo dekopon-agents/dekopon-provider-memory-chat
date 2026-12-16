@@ -59,7 +59,12 @@ fn help_lists_forget() {
     let help = command::<MemoryChat>(&["--help".to_owned()], false);
     let help = serde_json::to_value(help).unwrap();
     let stdout = help["stdout"].as_str().unwrap();
-    assert!(stdout.contains("forget"), "{help}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("forget ")),
+        "{help}"
+    );
     assert!(!stdout.contains("record"), "{help}");
 }
 

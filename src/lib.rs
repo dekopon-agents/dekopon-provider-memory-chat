@@ -416,26 +416,27 @@ fn forget(input: ForgetInput, storage_handle: &impl MemoryStore) -> Result<Value
         }
     }
     for _ in 0..FORGET_ATTEMPTS {
-        let (turns_size, turns_bytes) = read_file(storage_handle, TURNS)?;
-        let turns = parse_lines::<Turn>(&turns_bytes, "dekopon.chat-memory.turn")?;
-        let (removed, not_found): (Vec<&String>, Vec<&String>) = ids
-            .iter()
-            .partition(|id| turns.iter().any(|turn| &turn.id == *id));
-        let kept = turns
-            .iter()
-            .filter(|turn| !ids.contains(&turn.id))
-            .map(|turn| serde_json::to_vec(turn).map_err(|_| corrupt()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let (turns_size, mut turns_bytes) = read_file(storage_handle, TURNS)?;
+        let (found, remaining) = drop_turns_in_place(&mut turns_bytes, &ids)?;
+        let (mut removed, mut not_found) = (Vec::new(), Vec::new());
+        for (id, found) in ids.iter().zip(found) {
+            if found {
+                removed.push(id);
+            } else {
+                not_found.push(id);
+            }
+        }
+        let nothing_to_remove = removed.is_empty();
         let result = json!({
             "about": input.about,
             "removed": removed,
             "notFound": not_found,
-            "remaining": kept.len(),
+            "remaining": remaining,
         });
-        if removed.is_empty() {
+        if nothing_to_remove {
             return Ok(result);
         }
-        match storage_handle.replace(TURNS, turns_size, &join_lines(&kept)) {
+        match storage_handle.replace(TURNS, turns_size, &turns_bytes) {
             Ok(()) => return Ok(result),
             Err(StorageError::Busy) => continue,
             Err(failure) => return Err(storage(failure)),
@@ -445,6 +446,38 @@ fn forget(input: ForgetInput, storage_handle: &impl MemoryStore) -> Result<Value
         "storage-busy",
         "chat memory changed during every forget attempt; nothing was removed",
     ))
+}
+/// Validates every line and shifts the kept ones down over the dropped ones, so the log is
+/// held once: a log near the compaction threshold fits the guest's memory limit.
+/// Returns which ids were found and how many turns are left.
+fn drop_turns_in_place(
+    bytes: &mut Vec<u8>,
+    ids: &[String],
+) -> Result<(Vec<bool>, usize), MemoryError> {
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        return Err(corrupt());
+    }
+    let mut found = vec![false; ids.len()];
+    let (mut read, mut write, mut remaining) = (0, 0, 0);
+    while read < bytes.len() {
+        let end = bytes[read..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| read + offset + 1)
+            .ok_or_else(corrupt)?;
+        let turn: Turn = parse_line(&bytes[read..end - 1], "dekopon.chat-memory.turn")?;
+        match ids.iter().position(|id| *id == turn.id) {
+            Some(index) => found[index] = true,
+            None => {
+                bytes.copy_within(read..end, write);
+                write += end - read;
+                remaining += 1;
+            }
+        }
+        read = end;
+    }
+    bytes.truncate(write);
+    Ok((found, remaining))
 }
 fn bounded_result(turns: &[Turn], maximum: usize, max_bytes: u64) -> Result<Value, MemoryError> {
     let refs = turns.iter().collect::<Vec<_>>();
@@ -556,16 +589,17 @@ fn parse_lines<T: for<'de> Deserialize<'de>>(
     }
     bytes[..bytes.len() - 1]
         .split(|byte| *byte == b'\n')
-        .map(|line| {
-            let value: Value = serde_json::from_slice(line).map_err(|_| corrupt())?;
-            if value.get("format").and_then(Value::as_str) != Some(expected)
-                || value.get("version").and_then(Value::as_u64) != Some(1)
-            {
-                return Err(corrupt());
-            }
-            serde_json::from_value(value).map_err(|_| corrupt())
-        })
+        .map(|line| parse_line(line, expected))
         .collect()
+}
+fn parse_line<T: for<'de> Deserialize<'de>>(line: &[u8], expected: &str) -> Result<T, MemoryError> {
+    let value: Value = serde_json::from_slice(line).map_err(|_| corrupt())?;
+    if value.get("format").and_then(Value::as_str) != Some(expected)
+        || value.get("version").and_then(Value::as_u64) != Some(1)
+    {
+        return Err(corrupt());
+    }
+    serde_json::from_value(value).map_err(|_| corrupt())
 }
 fn join_lines(lines: &[Vec<u8>]) -> Vec<u8> {
     let mut output = Vec::new();
@@ -841,6 +875,25 @@ mod tests {
         assert_eq!(none["notFound"], json!(["missing"]));
         assert_eq!(none["remaining"], 5);
         assert_eq!(*store.data.borrow(), before);
+    }
+    #[test]
+    fn forget_refuses_a_corrupt_log_and_writes_nothing() {
+        let valid = six_turns().data.into_inner();
+        let mut bad_line = valid.clone();
+        bad_line.extend_from_slice(b"not-json\n");
+        let mut unterminated = valid.clone();
+        unterminated.pop();
+        for bytes in [bad_line, unterminated] {
+            let store = six_turns();
+            *store.data.borrow_mut() = bytes.clone();
+            assert_eq!(
+                forget(forget_input("deploy", &["b"]), &store)
+                    .unwrap_err()
+                    .code,
+                "memory-corrupt"
+            );
+            assert_eq!(*store.data.borrow(), bytes);
+        }
     }
     #[test]
     fn forget_keeps_a_turn_recorded_between_read_and_write() {
