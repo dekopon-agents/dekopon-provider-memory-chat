@@ -1,17 +1,18 @@
-//! Read-only write-denial hosting gap: the broker enforces read-write JSONL for the
-//! record route and read-only JSONL for recent/search when constructing its routed
+//! Write authority: the broker enforces read-write JSONL for the record and forget
+//! routes and read-only JSONL for recent/search when constructing its routed
 //! constraint catalog (`CapabilityRoute::chat_memory_access`, `ConstraintCatalog::new`).
 //! The real recent/search implementations call only size/read_chunk; no caller input
 //! can make either attempt append/replace. Record is hidden behind delivered-turn
-//! curation and cannot be invoked under a read-only grant. Thus no invocation of
-//! this unchanged component through the published broker can issue a write under a
-//! read-only grant. The injected-storage native denial witness stays in
+//! curation. Forget is the one command that writes: it runs only under its own
+//! `memory-chat.forget` grant, and without it the broker refuses the invocation
+//! before the component runs (`published_broker_refuses_forget_without_its_grant`).
+//! The injected-storage native denial witness stays in
 //! `src/lib.rs::tests::append_survives_refused_replace_and_read_only_denies_write`.
 #![cfg(unix)]
 use dekopon_broker::{
     Attestation, AttestorGrant, Broker, BrokerLimits, CapabilityRoute, ChatMemoryConfig,
     ChatTransportKind, ConstraintCatalog, ConstraintSet, Conversation, ConversationKind,
-    IdentityDirectory, InMemoryAuditLog, PolicyEngine, PolicyWorld,
+    IdentityDirectory, PolicyEngine, PolicyWorld,
 };
 use dekopon_broker_host::{
     BrokerHostLimits, BrokerProviderRegistry, CommandRunOutcome, Streams, asset::AssetInputs,
@@ -28,10 +29,7 @@ use dekopon_storage_host::{ContinuityPolicy, StorageHost, StorageLimits};
 use serde_json::{Value, json};
 use std::{
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const SLACK_USER: &str = "drn:slack:user:t0123abc:u9xyz";
@@ -79,11 +77,12 @@ fn constraint(
                 scope: StorageScope::PrivateConversation,
                 retention: Default::default(),
                 namespace: None,
+                isolation: Default::default(),
             }),
         },
     }
 }
-async fn broker(root: &Path) -> Broker<InMemoryAuditLog> {
+async fn broker(root: &Path, forget_granted: bool) -> Broker {
     let storage = StorageHost::open(root, StorageLimits::default()).unwrap();
     let registry = BrokerProviderRegistry::load_with_storage(
         [std::path::PathBuf::from(
@@ -101,7 +100,15 @@ async fn broker(root: &Path) -> Broker<InMemoryAuditLog> {
             .map(|(provider, capability)| (capability.id.clone(), provider.clone())),
     )
     .unwrap();
-    let policy = PolicyEngine::new(r#"
+    let forget = if forget_granted {
+        r#"
+        @id("forget") permit(principal == Dekopon::Principal::"maintainer",
+            action == Dekopon::Action::"memory-chat.forget", resource == Dekopon::Provider::"memory-chat")
+            when { context.via == "gateway" && context.agent == "reviewer" };"#
+    } else {
+        ""
+    };
+    let base = r#"
         @id("prompt") permit(principal == Dekopon::Principal::"maintainer",
             action == Dekopon::Action::"agent.prompt", resource == Dekopon::Agent::"reviewer")
             when { context.via == "gateway" };
@@ -113,7 +120,8 @@ async fn broker(root: &Path) -> Broker<InMemoryAuditLog> {
             when { context.via == "gateway" && context.agent == "reviewer" };
         @id("search") permit(principal == Dekopon::Principal::"maintainer",
             action == Dekopon::Action::"memory-chat.search", resource == Dekopon::Provider::"memory-chat")
-            when { context.via == "gateway" && context.agent == "reviewer" };"#, &world).unwrap();
+            when { context.via == "gateway" && context.agent == "reviewer" };"#;
+    let policy = PolicyEngine::new(&[base, forget].concat(), &world).unwrap();
     let constraints = ConstraintCatalog::new(
         [
             (
@@ -137,6 +145,13 @@ async fn broker(root: &Path) -> Broker<InMemoryAuditLog> {
                 RiskLevel::High,
                 StorageAccess::ReadOnly,
             ),
+            (
+                "memory-chat.forget",
+                CapabilityRoute::ChatMemoryForget,
+                EffectKind::LocalWrite,
+                RiskLevel::High,
+                StorageAccess::ReadWrite,
+            ),
         ]
         .map(|(name, route, effect, risk, access)| {
             (
@@ -153,7 +168,6 @@ async fn broker(root: &Path) -> Broker<InMemoryAuditLog> {
         constraints,
         IdentityDirectory::new([(SLACK_USER.parse().unwrap(), "maintainer".parse().unwrap())])
             .unwrap(),
-        Arc::new(InMemoryAuditLog::new(64).unwrap()),
         BrokerLimits::default(),
     )
     .unwrap()
@@ -199,6 +213,7 @@ fn claim(conversation: &str) -> Attestation {
             delivery: None,
             participant: None,
             github: None,
+            level: None,
         },
     )
 }
@@ -221,14 +236,25 @@ fn temp_root() -> std::path::PathBuf {
     std::fs::create_dir(&root).unwrap();
     root.canonicalize().unwrap()
 }
-async fn record(broker: &Broker<InMemoryAuditLog>, conversation: &str, id: &str, marker: &str) {
+async fn record(broker: &Broker, conversation: &str, id: &str, marker: &str) {
+    let timestamp = conversation.split_once(':').unwrap().1;
+    record_reply(broker, conversation, timestamp, id, marker).await;
+}
+/// Records a delivered reply posted at `timestamp` in the thread `conversation` names.
+async fn record_reply(
+    broker: &Broker,
+    conversation: &str,
+    timestamp: &str,
+    id: &str,
+    marker: &str,
+) {
     let claim = claim(conversation);
     let request = DeliveredTurnRequest::new(
         id.parse().unwrap(),
         TRACE.parse().unwrap(),
         DeliveryIdentity::Slack {
             channel: conversation.split_once(':').unwrap().0.into(),
-            timestamp: conversation.split_once(':').unwrap().1.into(),
+            timestamp: timestamp.into(),
         },
         marker.to_owned(),
         DeliveredAnswer::accepted_by_transport("assistant".into()),
@@ -244,8 +270,8 @@ async fn record(broker: &Broker<InMemoryAuditLog>, conversation: &str, id: &str,
         .unwrap();
     assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
 }
-async fn invoke_read(
-    broker: &Broker<InMemoryAuditLog>,
+async fn invoke_command(
+    broker: &Broker,
     conversation: &str,
     argv: &[&str],
     id: &str,
@@ -289,13 +315,8 @@ async fn invoke_read(
     let bytes = capture.join().unwrap();
     (result.result, bytes)
 }
-async fn read(
-    broker: &Broker<InMemoryAuditLog>,
-    conversation: &str,
-    argv: &[&str],
-    id: &str,
-) -> Value {
-    let (result, bytes) = invoke_read(broker, conversation, argv, id).await;
+async fn read(broker: &Broker, conversation: &str, argv: &[&str], id: &str) -> Value {
+    let (result, bytes) = invoke_command(broker, conversation, argv, id).await;
     assert_eq!(result.outcome, InvocationOutcome::Succeeded, "{result:?}");
     assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
     serde_json::from_slice(&bytes).unwrap()
@@ -323,7 +344,7 @@ fn stored_log(root: &Path) -> std::path::PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn published_broker_records_reads_searches_and_isolates_namespace() {
     let root = temp_root();
-    let host = broker(&root.join("storage")).await;
+    let host = broker(&root.join("storage"), false).await;
     record(
         &host,
         "c0123abc:1712345678.000100",
@@ -361,7 +382,7 @@ async fn published_broker_records_reads_searches_and_isolates_namespace() {
 #[tokio::test(flavor = "multi_thread")]
 async fn published_broker_bounds_ordered_whole_turns() {
     let root = temp_root();
-    let host = broker(&root.join("storage")).await;
+    let host = broker(&root.join("storage"), false).await;
     for (id, marker) in [
         ("turn-a", "alpha"),
         ("turn-b", "bravo"),
@@ -408,10 +429,10 @@ async fn published_broker_refuses_corrupt_and_truncated_log_lines() {
     .enumerate()
     {
         let root = temp_root();
-        let host = broker(&root.join("storage")).await;
+        let host = broker(&root.join("storage"), false).await;
         record(&host, "c0123abc:1712345678.000100", "seed", "seed").await;
         std::fs::write(stored_log(&root), fixture).unwrap();
-        let (result, bytes) = invoke_read(
+        let (result, bytes) = invoke_command(
             &host,
             "c0123abc:1712345678.000100",
             &["recent", "--last", "1"],
@@ -423,4 +444,157 @@ async fn published_broker_refuses_corrupt_and_truncated_log_lines() {
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+async fn seed_six_turns(host: &Broker, conversation: &str) {
+    for (index, (id, marker)) in [
+        ("turn-a", "lunch plans"),
+        ("turn-b", "deploy the gateway"),
+        ("turn-c", "weather"),
+        ("turn-d", "Deploy failed again"),
+        ("turn-e", "book club"),
+        ("turn-f", "after the deploy, a retro"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let timestamp = format!("1712345679.00010{index}");
+        record_reply(host, conversation, &timestamp, id, marker).await;
+    }
+}
+fn ids(result: &Value) -> Vec<String> {
+    result["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|turn| turn["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn published_broker_forgets_chosen_turns_under_its_grant() {
+    let root = temp_root();
+    let host = broker(&root.join("storage"), true).await;
+    let conversation = "c0123abc:1712345678.000100";
+    seed_six_turns(&host, conversation).await;
+    let found = read(
+        &host,
+        conversation,
+        &["search", "--query", "deploy"],
+        "search-deploy",
+    )
+    .await;
+    let found = ids(&found);
+    assert_eq!(found.len(), 3);
+    let forgotten = read(
+        &host,
+        conversation,
+        &[
+            "forget", "--about", "deploy", "--id", &found[0], "--id", &found[1],
+        ],
+        "forget-deploy",
+    )
+    .await;
+    assert_eq!(
+        forgotten,
+        json!({"about":"deploy","removed":[&found[0], &found[1]],"notFound":[],"remaining":4})
+    );
+    let after = read(
+        &host,
+        conversation,
+        &["search", "--query", "deploy"],
+        "search-after",
+    )
+    .await;
+    assert_eq!(ids(&after), [found[2].clone()]);
+    let recent = read(
+        &host,
+        conversation,
+        &["recent", "--last", "6"],
+        "recent-after",
+    )
+    .await;
+    let recent = ids(&recent);
+    assert_eq!(recent.len(), 4);
+    assert!(!recent.contains(&found[0]) && !recent.contains(&found[1]));
+    drop(host);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn published_broker_refuses_forget_without_its_grant() {
+    let root = temp_root();
+    let host = broker(&root.join("storage"), false).await;
+    let conversation = "c0123abc:1712345678.000100";
+    seed_six_turns(&host, conversation).await;
+    let found = ids(&read(
+        &host,
+        conversation,
+        &["search", "--query", "deploy"],
+        "search-deploy",
+    )
+    .await);
+    let log = stored_log(&root);
+    let before = std::fs::read(&log).unwrap();
+    let (result, bytes) = invoke_command(
+        &host,
+        conversation,
+        &["forget", "--about", "deploy", "--id", &found[0]],
+        "forget-ungranted",
+    )
+    .await;
+    assert_eq!(result.outcome, InvocationOutcome::Denied, "{result:?}");
+    assert!(bytes.is_empty());
+    assert_eq!(std::fs::read(&log).unwrap(), before);
+    drop(host);
+    std::fs::remove_dir_all(root).unwrap();
+}
+/// A log just under the compaction threshold: forget must rewrite it within the default
+/// guest memory limit, which a copy per stage (bytes, turns, lines, joined) exceeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn published_broker_forgets_from_a_log_near_the_compaction_threshold() {
+    let root = temp_root();
+    let host = broker(&root.join("storage"), true).await;
+    let conversation = "c0123abc:1712345678.000100";
+    record(&host, conversation, "turn-deploy", "deploy the gateway").await;
+    let log = stored_log(&root);
+    let seeded = std::fs::read(&log).unwrap();
+    let template: Value = serde_json::from_slice(&seeded[..seeded.len() - 1]).unwrap();
+    let mut filler = Vec::new();
+    for index in 0..8_388 {
+        let mut turn = template.clone();
+        turn["id"] = json!(format!("filler-{index}"));
+        turn["user"] = json!("x".repeat(1_060));
+        serde_json::to_writer(&mut filler, &turn).unwrap();
+        filler.push(b'\n');
+    }
+    filler.extend_from_slice(&seeded);
+    assert!(
+        filler.len() > 10_000_000 && filler.len() < 12_582_912,
+        "{}",
+        filler.len()
+    );
+    std::fs::write(&log, &filler).unwrap();
+    let found = ids(&read(
+        &host,
+        conversation,
+        &["search", "--query", "deploy"],
+        "search-large",
+    )
+    .await);
+    assert_eq!(found.len(), 1);
+    let forgotten = read(
+        &host,
+        conversation,
+        &["forget", "--about", "deploy", "--id", &found[0]],
+        "forget-large",
+    )
+    .await;
+    assert_eq!(
+        forgotten,
+        json!({"about":"deploy","removed":[&found[0]],"notFound":[],"remaining":8_388})
+    );
+    assert_eq!(
+        std::fs::read(&log).unwrap(),
+        filler[..filler.len() - seeded.len()]
+    );
+    drop(host);
+    std::fs::remove_dir_all(root).unwrap();
 }
