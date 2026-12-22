@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.0] - 2026-12-22
+
+- **Added:** `memory forget --about TOPIC --id ID` removes chosen turns under its own `memory-chat.forget` grant.
+- **Breaking:** the provider now has a fourth capability, which the broker must route as `chatMemoryForget` with read-write storage. It needs Dekopon 0.125.0 or newer.
+
 ## [0.6.2] - 2026-12-06
 
 - Update the SDK and test harness to Dekopon 0.106.0 and patched Wasmtime.
