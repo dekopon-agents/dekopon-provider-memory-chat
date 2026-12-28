@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.0] - 2026-12-28
+
+- Release from main, without a pull request (#21)
+- Propagate broker test setup and stdout capture failures (#22)
+
 ## [0.7.0] - 2026-12-22
 
 - **Added:** `memory forget --about TOPIC --id ID` removes chosen turns under its own `memory-chat.forget` grant.
